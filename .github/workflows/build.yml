@@ -1,0 +1,212 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create app files
+        run: |
+          cat > settings.gradle <<'END_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Island"
+          include ':app'
+          END_FILE
+          mkdir -p app
+          cat > app/build.gradle <<'END_FILE'
+          plugins {
+              id 'com.android.application' version '8.5.2'
+              id 'org.jetbrains.kotlin.android' version '1.9.24'
+          }
+          android {
+              namespace 'com.example.island'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.island'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          END_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'END_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+
+              <application android:label="Island">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".IslandService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating island overlay"/>
+                  </service>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          END_FILE
+          mkdir -p app/src/main/java/com/example/island
+          cat > app/src/main/java/com/example/island/MainActivity.kt <<'END_FILE'
+          package com.example.island
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  val button = Button(this)
+                  button.text = "Start island"
+                  button.setOnClickListener {
+                      if (!Settings.canDrawOverlays(this)) {
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:$packageName")))
+                      } else {
+                          startForegroundService(Intent(this, IslandService::class.java))
+                      }
+                  }
+                  setContentView(button)
+              }
+          }
+          END_FILE
+          mkdir -p app/src/main/java/com/example/island
+          cat > app/src/main/java/com/example/island/IslandService.kt <<'END_FILE'
+          package com.example.island
+
+          import android.animation.ValueAnimator
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.IBinder
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.WindowManager
+          import android.view.animation.OvershootInterpolator
+          import android.widget.TextView
+
+          class IslandService : Service() {
+              private var island: TextView? = null
+              private var state = 0
+              private val widths = intArrayOf(126, 320, 320)
+              private val heights = intArrayOf(37, 80, 150)
+              private val texts = arrayOf("●", "Incoming call\nDemo caller", "♫ Demo song\n⏮   ⏸   ⏭")
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) = START_STICKY
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("island", "Island", NotificationManager.IMPORTANCE_MIN))
+                  startForeground(1, Notification.Builder(this, "island")
+                      .setSmallIcon(android.R.drawable.star_on)
+                      .setContentTitle("Island is running").build())
+                  if (!Settings.canDrawOverlays(this)) { stopSelf(); return }
+
+                  val wm = getSystemService(WindowManager::class.java)
+                  val view = TextView(this)
+                  val shape = GradientDrawable()
+                  shape.setColor(Color.BLACK)
+                  shape.cornerRadius = dp(40).toFloat()
+                  view.background = shape
+                  view.setTextColor(Color.WHITE)
+                  view.gravity = Gravity.CENTER
+                  view.text = texts[0]
+
+                  val params = WindowManager.LayoutParams(dp(widths[0]), dp(heights[0]),
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT)
+                  params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                  params.y = dp(4)
+
+                  view.setOnClickListener {
+                      state = (state + 1) % 3
+                      val w = params.width
+                      val h = params.height
+                      view.animate().alpha(1f).setDuration(0).start()
+                      view.setTextColor(Color.TRANSPARENT)
+                      val anim = ValueAnimator.ofFloat(0f, 1f)
+                      anim.duration = 400
+                      anim.interpolator = OvershootInterpolator(1.4f)
+                      anim.addUpdateListener { a ->
+                          val t = a.animatedValue as Float
+                          params.width = (w + (dp(widths[state]) - w) * t).toInt()
+                          params.height = (h + (dp(heights[state]) - h) * t).toInt()
+                          if (view.isAttachedToWindow) wm.updateViewLayout(view, params)
+                      }
+                      anim.start()
+                      view.postDelayed({
+                          view.text = texts[state]
+                          view.setTextColor(Color.WHITE)
+                      }, 200)
+                  }
+                  wm.addView(view, params)
+                  island = view
+              }
+
+              override fun onDestroy() {
+                  island?.let { getSystemService(WindowManager::class.java).removeView(it) }
+                  super.onDestroy()
+              }
+          }
+          END_FILE
+          mkdir -p app/src/main/java/com/example/island
+          cat > app/src/main/java/com/example/island/BootReceiver.kt <<'END_FILE'
+          package com.example.island
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.provider.Settings
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action == Intent.ACTION_BOOT_COMPLETED && Settings.canDrawOverlays(context))
+                      context.startForegroundService(Intent(context, IslandService::class.java))
+              }
+          }
+          END_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: island-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
